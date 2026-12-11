@@ -1,0 +1,112 @@
+reports:
+
+  polr:
+    query: |
+      select 
+          ''                               AS POLR_c1_9_record_number,                
+          'POLR'                           AS POLR_c10_13_record_type,
+          ''                               AS POLR_c14_18_am_best_number,              
+          vpr.underlying_policy_num        AS POLR_c19_43_policy_number,
+          vpr.lob_prefix                   AS POLR_c44_45_line_of_business,            
+          vpr.trans_eff_dt                 AS POLR_c46_53_transaction_effective_date,
+          ''                               AS POLR_c54_58_naic_code,                  
+          vpr.underwriting_company         AS POLR_c59_78_company_name,
+          ''                               AS POLR_c79_79_risk_class,                  
+          ''                               AS POLR_c80_81_policy_class,                
+          vpr.original_inception_dt        AS POLR_c82_89_policy_inception_date,
+          vpr.effective_dt                 AS POLR_c90_97_policy_term_begin_date,
+          vpr.expiration_dt                AS POLR_c98_105_policy_term_end_date,
+          vpr.cancellation_eff_dt          AS POLR_c106_113_policy_cancellation_date,
+          'U'                              AS POLR_c114_114_mailing_address_type,      
+          vpr.insured_mailing_address1     AS POLR_c115_164_mailing_address_line1,
+          vpr.insured_mailing_address2     AS POLR_c165_214_mailing_address_line2,
+          vpr.insured_mailing_city         AS POLR_c215_244_mailing_city,
+          vpr.insured_mailing_state_code   AS POLR_c245_246_mailing_state,
+          vpr.insured_mailing_zipcode1     AS POLR_c247_255_mailing_postal_code,
+          'US'                             AS POLR_c256_257_mailing_country_code,
+          vpr.insured_home_phone           AS POLR_c258_267_home_phone,               
+          vpr.insured_mobile_phone         AS POLR_c268_277_cell_phone,                
+          ''                               AS POLR_c292_293_transaction_code,          
+          vpr.total_premium                AS POLR_c294_302_policy_premium,
+          vpr.third_party_bill_type        AS POLR_c303_303_premium_payment_plan,      
+          ''                               AS POLR_c304_305_premium_method_of_payment, 
+          vpr.trans_dt                     AS POLR_c306_313_transaction_processing_date
+      FROM (select *
+       from core_connect.cc_policy_data
+          where effective_dt >= '{start_date}'
+        AND effective_dt <  '{end_date}' + INTERVAL 1 DAY
+        ) vpr
+
+
+  prop:
+    query: |
+      select 
+          'PROP'                           AS prop_c10_13_record_type,
+          '01'                             AS prop_c54_55_sequence_number,
+          'U'                              AS prop_c120_120_property_address_type,
+          vpr.insured_risk_address1        AS prop_c121_170_property_address_line1,
+          vpr.insured_risk_address2        AS prop_c171_220_property_address_line2,
+          vpr.insured_risk_city            AS prop_c221_250_property_city,
+          vpr.insured_risk_state_code      AS prop_c251_252_property_state,
+          vpr.insured_risk_zipcode1        AS prop_c253_261_property_postal_code,
+          'US'                             AS prop_c262_263_property_country_code,
+          ''                               AS prop_c264_264_business_use,          
+          ''                               AS prop_c516_521_iso_main_policy_form, 
+          pri.ConstructionType             AS prop_c522_522_construction_code,     -- need mapping
+          pri.YearOfConstruction           AS prop_c523_526_year_built,
+          pri.Ppc                          AS prop_c527_528_public_protection_class,
+          pri.BuildingCodeEffectiveness    AS prop_c529_530_bceg,
+          ''                               AS prop_c531_533_territory_code,        
+          pri.SquareFeet                   AS prop_c534_541_square_footage,
+          ''                               AS prop_c542_546_deductible_1,          
+          ''                               AS prop_c547_551_deductible_2
+
+      FROM (select *
+      from core_connect.cc_policy_data
+          where effective_dt >= '{start_date}'
+        AND effective_dt <  '{end_date}' + INTERVAL 1 DAY
+        ) vpr
+      JOIN core_connect.cc_PolicyInfoes pi
+        ON vpr.policy_container_id = pi.PolicyInfoId
+      JOIN core_connect.cc_Coverages c
+        ON vpr.policy_container_id = c.CoverageId
+      -- JOIN core_connect.cc_PremiumCalcs pc
+      --   ON vpr.policy_container_id = pc.PremiumCalcId
+      JOIN core_connect.cc_PropertyInfoes pri
+        ON vpr.policy_container_id = pri.PropertyInfoId
+
+  prp1:
+    query: |
+      select 
+           'PRP1'               as c10_13_Record_Type, 
+              underlying_policy_num as c19_43_Policy_Number,
+              lob_prefix      as c44_45_LOB,
+              trans_eff_dt           as c46_53_Transaction_Effective_Date
+          FROM (select *
+          from core_connect.cc_policy_data
+              where effective_dt >= '{start_date}'
+            AND effective_dt < '{end_date}' + INTERVAL 1 DAY
+            ) vpr
+
+  subj:
+    query: |
+      
+
+          select 
+              'SUBJ'                           AS subj1_c10_13_record_type,
+              'PP'                             AS subj1_c54_55_relationship_to_policyholder,
+              vpr.insured_last_name            AS subj1_c56_85_last_name,
+              vpr.insured_first_name           AS subj1_c86_105_first_name,
+              vpr.insured_middle_name          AS subj1_c106_125_middle_name,
+              vpr.insured_name_suffix          AS subj1_c126_128_name_suffix,
+              vpr.insured_name_birth_dt        AS subj1_c129_136_date_of_birth,
+              ''                               AS subj1_c137_145_ssn,                 
+              'P'                              AS subj1_c175_175_name_type,            
+              vpr.insured_marital_status       AS subj1_c314_314_marital_status,       
+              'I'                              AS subj1_c315_315_subject_entity_type
+
+          FROM (select *
+           from core_connect.cc_policy_data
+              where effective_dt >= '{start_date}'
+            AND effective_dt < '{end_date}' + INTERVAL 1 DAY
+            ) vpr

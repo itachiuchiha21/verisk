@@ -1,0 +1,21 @@
+reports:
+  policy_report:
+    query: |
+
+      SELECT 
+      underlying_policy_num as 'Policy Number',
+      term_num as 'Policy Term',
+      policy_issue_dt as 'Bound Date',
+      effective_dt as 'PolicyEffDate',
+      expiration_dt as 'PolicyExpDate',
+      cancellation_dt as 'PolicyCancelDate',
+      cancellation_eff_dt as 'PolicyCancelEffDate',
+      cancellationReason as 'PolicyCancelReasonCode',
+      agency_id as 'AgencyID',
+      agency_commercial_name as 'AgentBrokerCompanyName',
+      CONCAT(agent_first_name, ' ', agent_last_name) AS AgentBrokerFullName,
+      trans_type_desc as PolicyStatus
+      FROM core_connect.cc_policy_data 
+      where partnercode='669' and trans_type_desc='Cancel Policy'
+      AND DATE(cancellation_dt) >= '{start_date}'
+      AND DATE(cancellation_dt) < '{end_date}'
