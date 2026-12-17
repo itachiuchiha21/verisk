@@ -1,0 +1,828 @@
+# xyz.yaml for verisk_test DAG - query = verisk-5-1.sql (do not edit the SQL here; edit the .sql and regenerate)
+reports:
+  verisk:
+    query: |
+      /* =====================================================================================
+         verisk-5-1.sql  -  DO-1285  (verisk-4-1.sql + control-character fix)
+         Verisk Coverage Verifier (CV-Exchange) - HO3 policy reporting extract, flat file
+         Target  : MySQL 8.x  (CTEs, window functions, REGEXP_REPLACE)
+         Layout  : Verisk_Field_Mapping_v1-New.xlsx, checked against the Verisk "Coverage Verifier
+                   Data Contribution Specifications" March 2025 v1.1  (guide page in [ ])
+         -------------------------------------------------------------------------------------
+         VERISK-5-1 (12/16) - DAG-path test (dag_path_test.py, 11/23): 8 PRP1 records carried a TAB
+           character from the source data (cc_Mortgagees.MailingAddress - 7 records at position 354,
+           the first byte of Interested Party 1 address line 1; 1 record at position 384).  A TAB,
+           CR or LF inside a fixed-width record breaks the file for any reader that treats it as a
+           separator.  Fix: every TAB / CR / LF in a record body is replaced by a space (one-for-one,
+           so all positions hold), and the mortgagee name / address / city / loan number are
+           cleaned and trimmed before padding.  No other logic changed.
+
+         VERISK-4-1 (12/15) - fixes for the 12/15 Airflow test run (verisk_test, KeyError '1,2'):
+           A. NO CURLY BRACES left in the file except the two date placeholders.  AJ's DAG runs
+              query.format(start_date=..., end_date=...); Python read the BCEG check
+              BCEG regex (one digit with a "1 or 2 times" repeat in curly braces) as a placeholder
+              named '1,2' and crashed.  The check is now
+              REGEXP '^[0-9][0-9]?$' (same meaning) and the Jinja example in the comments is gone.
+           B. rpt_begin / rpt_end now read  DATE('{start_date}')  /  DATE('{end_date}')  so the
+              DAG's .format() fills the reporting period.  Both dates are INCLUSIVE.
+              Running by hand in a SQL client: replace the two placeholders with real dates first.
+              (The  -- @param:  tags are kept, so verisk_test.py / bind-parameter DAGs still work.)
+           C. The final SELECT returns ONE column, verisk_line, already in file order.  A DAG that
+              joins columns with '|' or writes every column still produces the correct
+              1,145-byte lines, and the header/trailer come from this query - the DAG must NOT
+              add its own header or trailer.
+           D. No ';' and no text after the final SELECT except one comment marker, so the query
+              runs as a single statement through pandas / SQLAlchemy.  The notes that used to sit
+              at the bottom of the file are now at the end of this header block.
+           E. Review output: new dq flag 'encryption key not set (names/DOB/phones encrypted)'.
+
+         VERISK3-1 (12/01): same logic as Verisk3.sql, plus two hooks for verisk_test.py:
+           - the four `params` lines carry  -- @param:<name>  tags; the script fills them in
+             (--mode, --date / --begin / --end).
+           - the final SELECT sits after the  -- @@FINAL_SELECT@@  marker; the script swaps
+             in the file query or the review query.
+
+         WHAT CHANGED FROM verisk2.sql  (11/30 call with Fenghua Liu + data-team chat)
+           1. ONE SELECT statement, no temporary tables, no SET statements, so AJ's Airflow
+              DAG can run it as-is.  Every step is a CTE.
+           2. Transaction codes come from Fenghua's lookup table
+              core_connect.lk_verisk_transaction_code.  Rows with INCLUDE = 0 are excluded.
+              Transactions with no lookup row are also excluded (shown in the review output).
+           3. Daily filter is TRANSACTION EFFECTIVE DATE (trans_eff_dt) - Josh's preference.
+           4. Run parameters live in the `params` CTE (the only lines the DAG changes):
+              run_mode, reporting period begin/end, and the header's create date/time.
+           5. run_mode = 'INITIAL' produces the go-live snapshot Josh asked for (guide p.20
+              option 2): the latest transaction of every in-force or future-effective policy
+              term, sent with transaction code IL (Initial Load).  run_mode = 'DAILY' produces
+              the normal day-over-day file.
+           6. EFHR header and EFTR trailer are built inside the same query.
+           7. Coverage and mortgagee work is limited to the transactions in scope instead of
+              scanning all of cc_Coverages / cc_Mortgagees.
+
+         REVISION 12/10 - value profile (profile_values.py) answered the open placeholders:
+           test_trans_flag 1 = test -> test transactions are now filtered out; MortgageeType is the
+           position (1st/2nd/3rd) -> party type is always M and parties are ordered 1st, 2nd, 3rd;
+           BusinessPur is yes/no/NULL -> existing Y/N rule confirmed.
+
+         REVISION 12/08 - decryption: last names, birth dates and phones go through
+           core_connect.fn_decrypt(col, encryption_key).  The key comes from AWS Secrets Manager at
+           run time (params.encryption_key); with no key the columns stay encrypted and the
+           validator fails the file.  Billing step narrowed first (12/07: was hanging).
+
+         REVISION 12/06 - Fenghua's Data Team chat logic: premium payment plan from
+           payment_method (1-Pay A, 2-Pay S, 4-Pay Q, Escrow Bill A, else O); construction
+           code from ConstructionType (else 1); premium method of payment from the latest
+           cc_billing_data.payment_type via vTrue_Majesco_Policy_Num.
+
+         REVISION 12/04 - insured last name, birth date and phones arrive ENCRYPTED in
+           cc_policy_data.  Phones are now used only when they look like a phone number.
+
+         REVISION 12/03 - Josh: Personal Injury 'Y' / 'Yes' -> limit = Coverage E limit.
+
+         REVISION 12/02 (b) - run on Core Connect: company name is 'Trusted Resource Und...', so
+           NAIC 16881 also matches 'TRUSTED RESOURCE%'; invalid birth dates (year 0000 / day 00)
+           are zero-filled; review output now shows the full underwriting_company.
+
+         REVISION 12/02 - Josh's answers: NAIC by company (TRUE 16881, TRUE OH 38652); risk class
+           S on all records; BCEG Ungraded / Non-participating -> 99; sinkhole 'Y' -> Coverage A
+           amount; max 3 mortgagees accepted; DAILY picks a transaction on the later of its
+           effective date and its processing date (back-dated -> next report after processing).
+
+         REVISION 12/01 (c) - INITIAL run fixes: record bodies forced to ASCII (fixed width is
+           counted in bytes); Canadian mailing / mortgagee addresses get country CA and keep the
+           letters in their postal code; mortgagee rows with no name are skipped.
+
+         REVISION 12/01 (b) - lookup table columns confirmed: no verisk_code_desc column, so
+           the review's verisk_code_desc now shows the lookup's amend_trans_desc.
+
+         REVISION 12/01 - Verisk_Field_Mapping_v1-New.xlsx + Fenghua's coverage note
+           8. Coverage limits now come from cc_PremiumCalcs per the new mapping:
+                COVA CoverageALimit, COVE CoverageELimit, COVF CoverageFLimit,
+                HURR HurricaneDeductibleLimit, WDHL WindHailDeductibleLimit,
+                SDPP PPScheduledLimitstotalLimit.
+           9. COVB / COVC / COVD = cc_Coverages percentage (e.g. '10%') / 100 x Coverage A,
+              rounded to whole dollars (Fenghua's formula).
+          10. SinkholeCoverageLimit / PersonalInjuryLimit can hold 'N' / 'NO': any non-numeric
+              value is treated as "no amount" so text can never land in a numeric field.
+          11. Deductible 2 and the POLR record number no longer point at a source column in
+              the mapping - unchanged here (zero-fill / generated sequence).
+
+         OUTPUT (what AJ's DAG consumes)
+           verisk_line  the 1,145-byte fixed-width record, one row per file line, already in
+                        file order (EFHR first, EFTR last).  Write it as-is, one line per row,
+                        no header row, no quoting, no extra header/trailer.
+
+         FIELD-BY-FIELD REVIEW
+           Swap the last statement for   SELECT * FROM review ORDER BY c_19_43_policy_number, policy_id
+           to get one row per transaction with every formatted field, the raw values behind
+           the code-table fields, and data-quality checks (dq_issues).
+
+         NOTES ON THE DRAFT HEADER / TRAILER SQL (data-team chat) - fixed in this file
+           - Header ran ROW_NUMBER() over cc_policy_data, giving one EFHR per policy; the file
+             needs exactly ONE header, record number always 000000001 [50].
+           - Trailer record type was 'EFHR'; it must be 'EFTR', and it needs ONE row whose
+             record number is the last line number (body count + 2).
+           - Input Format is positions 20-22 (3 bytes), not 20-23; the second date column is
+             positions 49-56 (Reporting Period End), not 41-48.
+           - Total Number of Records = body records only, excluding header and trailer [51].
+           - The draft filtered on effective_dt (term begin); Josh's filter is trans_eff_dt.
+
+         COVERAGE B-D FORMULA - differences from the snippet in the data-team chat
+           - Snippet: COALESCE(pct / 100 * CoverageA, -1).  A -1 written into an 8-byte
+             numeric field breaks the record, so a missing percentage leaves the bucket out
+             instead (the review output's dq_issues flags 'COVB/C/D percentage missing').
+             A 0% (e.g. Coverage B excluded) is a real zero: no bucket, no flag (run 12/01).
+           - DECIMAL instead of FLOAT (exact maths).
+           - Base is the same Coverage A that goes in bucket 1, so B-D always agree with COVA.
+
+         OPEN QUESTIONS FOR JOSH
+           - trans_eff_dt filter: confirm every transaction is reported exactly once in
+             contiguous periods [6], or switch to trans_dt (processing date).
+           - Go-live: the guide "strongly recommends" 18-24 months of history (run DAILY with
+             a wide period) over the IL snapshot (run_mode = 'INITIAL') [20].
+           - WL (renewal with lapse) has no rule yet.  Producer fields are left blank (Josh: OK).
+           - Sinkhole / Personal Injury: when the value is 'Y' / 'YES' with no dollar limit,
+             the bucket is sent with a zero limit; 'N' / 'NO' / blank leaves it out.  Confirm.
+           - AM Best number: TRUE has none (Demotech rated); field is zero-filled - confirm with Verisk.
+
+         Open items are tagged  -- TODO(DO-1285)
+         ===================================================================================== */
+
+      WITH
+      /* -------------------------------------------------------------------------------------
+         PARAMETERS - the DAG sets these.  AJ's DAG: .format(start_date=..., end_date=...)
+         fills the two date placeholders.  Dates are inclusive.
+         ------------------------------------------------------------------------------------- */
+      params AS (
+          SELECT
+              'DAILY'               AS run_mode,     -- @param:run_mode   'DAILY' or 'INITIAL' (go-live snapshot)
+              DATE('{start_date}')  AS rpt_begin,    -- @param:rpt_begin  reporting period begin (inclusive)
+              DATE('{end_date}')    AS rpt_end,      -- @param:rpt_end    period end (inclusive); INITIAL: as-of date
+              NOW()                 AS run_ts,       -- @param:run_ts     header Date/Time Created
+              ''                    AS encryption_key -- @param:encryption_key  NEVER type the key here: the DAG / test
+                                                      --   script fills it at run time from AWS Secrets Manager
+      ),
+
+      /* -------------------------------------------------------------------------------------
+         STEP 1  Transactions + Verisk transaction code from the lookup table
+                 core_connect.lk_verisk_transaction_code (confirmed 12/01): id, trans_type_desc,
+                 amend_desc, amend_trans_desc, verisk_trans_code, include, loading_timestamp.
+                 Join key trans_type_desc + amend_desc must be unique in the lookup - check:
+                   SELECT trans_type_desc, amend_desc, COUNT(*) FROM core_connect.lk_verisk_transaction_code
+                   GROUP BY 1, 2 HAVING COUNT(*) > 1;      -- must return no rows
+                 A row with include = 1 but no verisk_trans_code is treated as unmapped.
+         ------------------------------------------------------------------------------------- */
+      txn AS (
+          SELECT pd.*,
+                 NULLIF(TRIM(lk.verisk_trans_code), '') AS lk_trans_code,     -- varchar(10) in the lookup; file field is 2 bytes
+                 lk.amend_trans_desc  AS lk_code_desc,                          -- lookup has no Verisk description column
+                 lk.include           AS lk_include,
+                 ROW_NUMBER() OVER (PARTITION BY pd.underlying_policy_num, pd.effective_dt     -- latest activity per policy TERM
+                                    ORDER BY pd.trans_dt DESC, pd.policy_id DESC)  AS term_txn_rank
+          FROM core_connect.cc_policy_data pd
+          CROSS JOIN params p
+          LEFT JOIN core_connect.lk_verisk_transaction_code lk
+                 ON lk.trans_type_desc = pd.trans_type_desc
+                AND lk.amend_desc      = pd.amend_desc
+          WHERE (   p.run_mode = 'INITIAL'
+                 -- DAILY (Josh 12/02): report a transaction on the LATER of its effective date and
+                 -- its processing date.  Same-day and back-dated -> the day it was processed;
+                 -- future-dated -> the day it takes effect.  Every transaction lands in exactly one day.
+                 OR (    DATE(pd.trans_dt) >= p.rpt_begin AND DATE(pd.trans_dt) <= p.rpt_end
+                     AND DATE(pd.trans_eff_dt) <= DATE(pd.trans_dt))
+                 OR (    DATE(pd.trans_eff_dt) >= p.rpt_begin AND DATE(pd.trans_eff_dt) <= p.rpt_end
+                     AND DATE(pd.trans_eff_dt) >  DATE(pd.trans_dt)))
+            AND COALESCE(lk.include, 1) = 1     -- drop INCLUDE = 0 before ranking; unmapped rows kept for review
+            AND COALESCE(pd.test_trans_flag, 0) = 0       -- 12/10 profile: 1 = test transaction, 0 = real
+      ),
+
+      /* -------------------------------------------------------------------------------------
+         STEP 2  Scope of this run
+           DAILY   : every included transaction in the period, with its lookup code.
+           INITIAL : one row per policy term = its latest transaction, for terms that are in
+                     force on rpt_end or begin after it (future renewals), code IL.  Terms whose
+                     latest activity is an effective cancellation are left out.
+         ------------------------------------------------------------------------------------- */
+      scope AS (
+          SELECT t.*,
+                 CASE WHEN p.run_mode = 'INITIAL' THEN 'IL' ELSE t.lk_trans_code END            AS verisk_trans_code,
+                 CASE WHEN p.run_mode = 'INITIAL' THEN 'Initial Load' ELSE t.lk_code_desc END   AS verisk_code_desc
+          FROM txn t
+          CROSS JOIN params p
+          WHERE p.run_mode = 'DAILY'
+             OR (    p.run_mode = 'INITIAL'
+                 AND t.term_txn_rank = 1
+                 AND t.lk_trans_code IS NOT NULL
+                 AND t.expiration_dt > p.rpt_end                                   -- in force or future-effective
+                 AND NOT (    t.lk_trans_code IN ('CA','NP','NR','NT','FC','CK','IC','CU')
+                          AND COALESCE(t.cancellation_eff_dt, t.trans_eff_dt) <= p.rpt_end))
+      ),
+
+      /* -------------------------------------------------------------------------------------
+         STEP 3  PROP coverage buckets 1-15 (positions 552-971, 15 x 28 bytes)
+                 Bucket = Coverage Type (4 A/N) + Individual (8 N) + Occurrence (8 N) + CSL (8 N).
+                 Only coverages with a value are reported, left to right, no gaps [18].
+                 Unused buckets = 4 spaces + 24 zeros.  Endorsement deductibles -> CSL [108].
+         ------------------------------------------------------------------------------------- */
+      -- Amount parsing: a value counts as a dollar amount only if it is numeric after removing
+      -- '$' and ','.  Text such as 'N' / 'NO' (seen in SinkholeCoverageLimit and
+      -- PersonalInjuryLimit) is treated as "no amount".
+      cov_src AS (
+          SELECT sc.policy_container_id AS container_id,
+                 -- COVA: mapping v1-New -> cc_PremiumCalcs.CoverageALimit
+                 COALESCE(pc.CoverageALimit, c.CoverageA)                         AS cov_a_raw,
+                 -- COVB-COVD: cc_Coverages holds a PERCENTAGE of Coverage A ('10%'); the
+                 -- PremiumCalcs limits hold a decimal, not dollars (Fenghua 12/01).
+                 -- Limit = percentage / 100 x Coverage A  (Fenghua's formula; see notes)
+                 c.CoverageB AS cov_b_pct, c.CoverageC AS cov_c_pct, c.CoverageD AS cov_d_pct,
+                 pc.CoverageELimit,                                               -- COVE: mapping v1-New
+                 pc.CoverageFLimit,                                               -- COVF: mapping v1-New
+                 COALESCE(pc.HurricaneDeductibleLimit, c.HurricaneDeductibleAmount) AS hurr_ded,   -- TODO(DO-1285): confirm $ not %
+                 COALESCE(pc.WindHailDeductibleLimit,  c.WindHailDeductibleAmount)  AS wdhl_ded,   -- TODO(DO-1285): confirm $ not %
+                 COALESCE(pc.PPScheduledLimitstotalLimit,                         -- SDPP: mapping v1-New
+                          pc.TotalSumSPPLimit,
+                          (SELECT SUM(s.`limit`) FROM core_connect.cc_SPPs s
+                            WHERE s.PolicyContainerId = sc.policy_container_id))  AS spp_total_limit,
+                 pc.SinkholeCoverageLimit,                                        -- mapping: "value is 'N' or 'NO' ???"
+                 pc.PersonalInjuryLimit                                           -- mapping: "value is 'N' or 'NO' ???"
+          FROM scope sc                                                           -- only containers in this run
+          LEFT JOIN core_connect.cc_Coverages    c  ON c.CoverageId     = sc.policy_container_id
+          LEFT JOIN core_connect.cc_PremiumCalcs pc ON pc.PremiumCalcId = sc.policy_container_id
+      ),
+      cov_num AS (
+          SELECT s.*,
+                 CASE WHEN REPLACE(REPLACE(TRIM(cov_a_raw), ',', ''), '$', '') REGEXP '^[0-9]+([.][0-9]+)?$'
+                      THEN CAST(REPLACE(REPLACE(TRIM(cov_a_raw), ',', ''), '$', '') AS DECIMAL(15,2)) END AS cov_a_amt
+          FROM cov_src s
+      ),
+      -- lim = Individual Limit;  ded = endorsement deductible -> CSL Limit field [108]
+      -- flag = coverage reported with a Y/YES value but no dollar amount (bucket sent with zero limit)
+      -- Guide p.108: COVA and COVB first, then the rest (CV-E notices show only 6 buckets).
+      cov_rows AS (
+                    SELECT container_id,  1 AS ord, 'COVA' AS cov_type, CAST(cov_a_amt AS CHAR) AS lim, NULL AS ded FROM cov_num
+          UNION ALL SELECT container_id,  2, 'COVB',
+                           CAST(ROUND(CAST(NULLIF(REPLACE(TRIM(cov_b_pct), '%', ''), '') AS DECIMAL(9,4)) / 100 * cov_a_amt) AS CHAR), NULL FROM cov_num
+          UNION ALL SELECT container_id,  3, 'COVC',
+                           CAST(ROUND(CAST(NULLIF(REPLACE(TRIM(cov_c_pct), '%', ''), '') AS DECIMAL(9,4)) / 100 * cov_a_amt) AS CHAR), NULL FROM cov_num
+          UNION ALL SELECT container_id,  4, 'COVD',
+                           CAST(ROUND(CAST(NULLIF(REPLACE(TRIM(cov_d_pct), '%', ''), '') AS DECIMAL(9,4)) / 100 * cov_a_amt) AS CHAR), NULL FROM cov_num
+          UNION ALL SELECT container_id,  5, 'COVE', CoverageELimit,        NULL     FROM cov_num
+          UNION ALL SELECT container_id,  6, 'COVF', CoverageFLimit,        NULL     FROM cov_num
+          UNION ALL SELECT container_id,  7, 'HURR', NULL,                  hurr_ded FROM cov_num
+          UNION ALL SELECT container_id,  8, 'WDHL', NULL,                  wdhl_ded FROM cov_num
+          UNION ALL SELECT container_id,  9, 'SDPP', spp_total_limit,       NULL     FROM cov_num
+          UNION ALL SELECT container_id, 10, 'SINK',                                 -- Josh 12/02: 'Y' -> Coverage A amount
+                           CASE WHEN UPPER(TRIM(SinkholeCoverageLimit)) IN ('Y', 'YES') THEN CAST(cov_a_amt AS CHAR)
+                                ELSE SinkholeCoverageLimit END, NULL FROM cov_num
+          UNION ALL SELECT container_id, 11, 'PEIJ',                                 -- Josh 12/03: 'Y' -> Coverage E limit
+                           CASE WHEN UPPER(TRIM(PersonalInjuryLimit)) IN ('Y', 'YES') THEN CoverageELimit
+                                ELSE PersonalInjuryLimit END, NULL FROM cov_num
+      ),
+      cov_clean AS (
+          SELECT container_id, ord, cov_type,
+                 CASE WHEN REPLACE(REPLACE(TRIM(lim), ',', ''), '$', '') REGEXP '^[0-9]+([.][0-9]+)?$'
+                      THEN ROUND(CAST(REPLACE(REPLACE(TRIM(lim), ',', ''), '$', '') AS DECIMAL(15,2))) ELSE 0 END AS lim_whole,   -- COV: whole dollars
+                 CASE WHEN REPLACE(REPLACE(TRIM(ded), ',', ''), '$', '') REGEXP '^[0-9]+([.][0-9]+)?$'
+                      THEN ROUND(CAST(REPLACE(REPLACE(TRIM(ded), ',', ''), '$', '') AS DECIMAL(15,2))) ELSE 0 END AS ded_whole,
+                 CASE WHEN UPPER(TRIM(COALESCE(lim, ''))) IN ('Y', 'YES') THEN 1 ELSE 0 END                     AS yes_flag   -- TODO(DO-1285): Josh - report SINK/PEIJ when 'Y' with no limit?
+          FROM cov_rows
+      ),
+      cov AS (
+      SELECT container_id,
+             COUNT(*) AS cov_bucket_count,
+             GROUP_CONCAT(CONCAT(cov_type, ':', lim_whole, IF(ded_whole > 0, CONCAT(' ded ', ded_whole), ''))
+                          ORDER BY ord SEPARATOR ' | ') AS cov_summary,
+             CONCAT(
+                 GROUP_CONCAT(
+                     CONCAT(cov_type,
+                            LPAD(lim_whole, 8, '0'),    -- Individual Limit (whole dollars)
+                            '00000000',                 -- Occurrence Limit (Z-HO)
+                            LPAD(ded_whole, 8, '0'))    -- CSL Limit = endorsement deductible (DED), else zeros
+                     ORDER BY ord SEPARATOR ''),
+                 REPEAT(CONCAT('    ', REPEAT('0', 24)), 15 - COUNT(*))
+             ) AS cov_buckets_552_971
+      FROM cov_clean
+      WHERE lim_whole > 0 OR ded_whole > 0 OR yes_flag = 1
+      GROUP BY container_id
+      ),
+      cov_inputs AS (   -- raw coverage inputs, for the review output only
+          SELECT container_id,
+                 CONCAT_WS(' | ', CONCAT('A=', COALESCE(cov_a_raw, 'NULL')),
+                                  CONCAT('B=', COALESCE(cov_b_pct, 'NULL')),
+                                  CONCAT('C=', COALESCE(cov_c_pct, 'NULL')),
+                                  CONCAT('D=', COALESCE(cov_d_pct, 'NULL')),
+                                  CONCAT('SINK=', COALESCE(SinkholeCoverageLimit, 'NULL')),
+                                  CONCAT('PEIJ=', COALESCE(PersonalInjuryLimit, 'NULL'))) AS cov_raw_inputs
+          FROM cov_src
+      ),
+
+      /* -------------------------------------------------------------------------------------
+         STEP 4  PRP1 Interested Parties 1-3 (positions 302-1033, 3 x 244 bytes)
+                 Mortgagees ordered 1st, 2nd, 3rd (MortgageeType), then MortgageeId.  > 3 parties needs a MISC record.
+         ------------------------------------------------------------------------------------- */
+      m AS (
+          SELECT m.PolicyContainerId AS container_id,
+                 ROW_NUMBER() OVER (PARTITION BY m.PolicyContainerId
+                                    ORDER BY CASE LOWER(TRIM(COALESCE(m.MortgageeType, '')))
+                                                  WHEN '1st' THEN 1 WHEN 'first' THEN 1
+                                                  WHEN '2nd' THEN 2 WHEN '3rd' THEN 3 ELSE 9 END,
+                                             m.MortgageeId)                                AS rn,
+                 COUNT(*)     OVER (PARTITION BY m.PolicyContainerId)                         AS party_count,
+                 CONCAT(
+                     'M',                                                              -- Type, Table 19: always Mortgagee (12/10 profile:
+                                                                                       --   MortgageeType holds the position 1st/2nd/3rd, not a party type)
+                     RPAD(TRIM(REPLACE(REPLACE(REPLACE(COALESCE(m.MortgageeName, ''), CHAR(9 USING utf8mb4), ' '), CHAR(13 USING utf8mb4), ' '), CHAR(10 USING utf8mb4), ' ')), 50, ' '),                     -- Name
+                     'U',                                                              -- Address Type (unparsed)
+                     RPAD(TRIM(REPLACE(REPLACE(REPLACE(COALESCE(m.MailingAddress, ''), CHAR(9 USING utf8mb4), ' '), CHAR(13 USING utf8mb4), ' '), CHAR(10 USING utf8mb4), ' ')), 50, ' '),                    -- Line 1
+                     RPAD('', 50, ' '),                                                -- Line 2
+                     RPAD(TRIM(REPLACE(REPLACE(REPLACE(COALESCE(m.City, ''), CHAR(9 USING utf8mb4), ' '), CHAR(13 USING utf8mb4), ' '), CHAR(10 USING utf8mb4), ' ')), 30, ' '),                              -- City
+                     RPAD(COALESCE(m.State, ''), 2, ' '),                              -- State
+                     RPAD(LEFT(REGEXP_REPLACE(UPPER(CONCAT(COALESCE(m.ZipCode, ''), COALESCE(m.ZipCode2, ''))), '[^0-9A-Z]', ''), 9), 9, ' '),  -- Postal
+                     CASE WHEN UPPER(TRIM(m.State)) IN ('AB','BC','MB','NB','NL','NF','NS','NT','NU','ON','PE','QC','PQ','SK','YT')
+                          THEN 'CA' ELSE 'US' END,                                     -- Country (Table 11)
+                     '000000000',                                                      -- Tax ID (N, unknown)
+                     RPAD(TRIM(REPLACE(REPLACE(REPLACE(COALESCE(m.LoanNumber, ''), CHAR(9 USING utf8mb4), ' '), CHAR(13 USING utf8mb4), ' '), CHAR(10 USING utf8mb4), ' ')), 40, ' ')                         -- Loan Number
+                 ) AS party_seg
+          FROM core_connect.cc_Mortgagees m
+          JOIN scope sc ON sc.policy_container_id = m.PolicyContainerId
+          WHERE NULLIF(TRIM(m.MortgageeName), '') IS NOT NULL     -- run 12/01: 1 mortgagee row with no name
+      ),
+
+      /* -------------------------------------------------------------------------------------
+         STEP 4b Premium Method of Payment source (Fenghua, Data Team chat 12/03)
+                 cc_billing_data stores MAJESCO policy numbers and has no container id, so it is
+                 bridged to the TRUE policy number through core_connect.vTrue_Majesco_Policy_Num.
+                 One row per TRUE policy: its most recent billing transaction (record_timestamp).
+         ------------------------------------------------------------------------------------- */
+      scope_pol AS (
+          SELECT DISTINCT underlying_policy_num FROM scope
+      ),
+      billing_map AS (                                   -- TRUE -> Majesco, only for this run's policies
+          SELECT DISTINCT v.majesco_policy_num, v.trueins_policy_num
+          FROM core_connect.vTrue_Majesco_Policy_Num v
+          JOIN scope_pol sp ON sp.underlying_policy_num = v.trueins_policy_num
+      ),
+      billing_rows AS (                                  -- only billing rows for those Majesco numbers
+          SELECT bm.trueins_policy_num, b.payment_type, b.record_timestamp, b.trans_detail_id
+          FROM core_connect.cc_billing_data b
+          JOIN billing_map bm ON bm.majesco_policy_num = b.policy_num
+      ),
+      billing_pay AS (                                   -- most recent billing row per TRUE policy
+          SELECT trueins_policy_num, payment_type
+          FROM (
+              SELECT trueins_policy_num, payment_type,
+                     ROW_NUMBER() OVER (PARTITION BY trueins_policy_num
+                                        ORDER BY record_timestamp DESC, trans_detail_id DESC) AS rn
+              FROM billing_rows
+          ) x
+          WHERE rn = 1
+      ),
+      mort AS (
+      SELECT container_id,
+             MAX(party_count) AS mortgagee_count,
+             CONCAT(
+                 COALESCE(MAX(CASE WHEN rn = 1 THEN party_seg END), CONCAT(REPEAT(' ', 195), '000000000', REPEAT(' ', 40))),
+                 COALESCE(MAX(CASE WHEN rn = 2 THEN party_seg END), CONCAT(REPEAT(' ', 195), '000000000', REPEAT(' ', 40))),
+                 COALESCE(MAX(CASE WHEN rn = 3 THEN party_seg END), CONCAT(REPEAT(' ', 195), '000000000', REPEAT(' ', 40)))
+             ) AS parties_302_1033
+      FROM m
+      WHERE rn <= 3
+      GROUP BY container_id
+      ),
+
+      /* -------------------------------------------------------------------------------------
+         STEP 5  Every field formatted to its Verisk length/type, then the record bodies
+                 (positions 10-1145).  The record number (1-9) is added in STEP 7.
+         ------------------------------------------------------------------------------------- */
+      raw AS (
+          SELECT
+              vpr.policy_id,
+              vpr.policy_container_id,
+              vpr.trans_type_desc,
+              vpr.amend_desc,
+              vpr.amend_trans_desc,
+              vpr.amend_func_desc,
+              vpr.lob_description,
+              vpr.trans_dt,
+              vpr.verisk_trans_code,
+              vpr.verisk_code_desc,
+              vpr.lk_include,
+              vpr.underlying_policy_num,
+              vpr.underwriting_company,
+              vpr.original_inception_dt,
+              vpr.effective_dt,
+              vpr.expiration_dt,
+              vpr.cancellation_eff_dt,
+              vpr.trans_eff_dt,
+              vpr.total_premium,
+              vpr.third_party_bill_type,
+              vpr.payment_method,
+              vpr.insured_mailing_address1, vpr.insured_mailing_address2, vpr.insured_mailing_city,
+              vpr.insured_mailing_state_code, vpr.insured_mailing_zipcode1,
+              vpr.insured_risk_address1, vpr.insured_risk_address2, vpr.insured_risk_city,
+              vpr.insured_risk_state_code, vpr.insured_risk_zipcode1,
+              CASE WHEN p.encryption_key = '' THEN 1 ELSE 0 END    AS key_missing,       -- 4-1: review flag
+              -- Encrypted in cc_policy_data -> core_connect.fn_decrypt(col, key) (Fenghua, Data Team chat 12/04)
+              CASE WHEN p.encryption_key = '' THEN vpr.insured_last_name ELSE COALESCE(core_connect.fn_decrypt(vpr.insured_last_name, p.encryption_key), vpr.insured_last_name) END AS insured_last_name,
+              vpr.insured_first_name, vpr.insured_middle_name, vpr.insured_name_suffix,
+              CASE WHEN p.encryption_key = '' THEN vpr.insured_name_birth_dt ELSE COALESCE(core_connect.fn_decrypt(vpr.insured_name_birth_dt, p.encryption_key), vpr.insured_name_birth_dt) END AS insured_name_birth_dt,
+              vpr.insured_marital_status,
+              CASE WHEN p.encryption_key = '' THEN vpr.second_insured_last_name ELSE COALESCE(core_connect.fn_decrypt(vpr.second_insured_last_name, p.encryption_key), vpr.second_insured_last_name) END AS second_insured_last_name,
+              vpr.second_insured_first_name, vpr.second_insured_middle_name, vpr.second_insured_name_suffix,
+              CASE WHEN p.encryption_key = '' THEN vpr.second_insured_name_birth_dt ELSE COALESCE(core_connect.fn_decrypt(vpr.second_insured_name_birth_dt, p.encryption_key), vpr.second_insured_name_birth_dt) END AS second_insured_name_birth_dt,
+              UPPER(TRIM(COALESCE(vpr.payment_method, '')))        AS pay_plan_src,     -- Fenghua: plan comes from payment_method
+              bp.payment_type                                      AS bill_payment_type, -- method comes from billing
+              CASE WHEN COALESCE(CASE WHEN p.encryption_key = '' THEN vpr.insured_home_phone ELSE COALESCE(core_connect.fn_decrypt(vpr.insured_home_phone, p.encryption_key), vpr.insured_home_phone) END, '') REGEXP '^[0-9 ().+-]*$'      -- run 12/04: source is encrypted text,
+                   THEN REGEXP_REPLACE(COALESCE(CASE WHEN p.encryption_key = '' THEN vpr.insured_home_phone ELSE COALESCE(core_connect.fn_decrypt(vpr.insured_home_phone, p.encryption_key), vpr.insured_home_phone) END, ''), '[^0-9]', '')   -- digits pulled from it are not a phone
+                   ELSE '' END AS home_digits,
+              CASE WHEN COALESCE(CASE WHEN p.encryption_key = '' THEN vpr.insured_mobile_phone ELSE COALESCE(core_connect.fn_decrypt(vpr.insured_mobile_phone, p.encryption_key), vpr.insured_mobile_phone) END, '') REGEXP '^[0-9 ().+-]*$'      -- run 12/04: source is encrypted text,
+                   THEN REGEXP_REPLACE(COALESCE(CASE WHEN p.encryption_key = '' THEN vpr.insured_mobile_phone ELSE COALESCE(core_connect.fn_decrypt(vpr.insured_mobile_phone, p.encryption_key), vpr.insured_mobile_phone) END, ''), '[^0-9]', '')   -- digits pulled from it are not a phone
+                   ELSE '' END AS cell_digits,
+              vpr.agency_id, vpr.agency_commercial_name, vpr.agent_id,          -- producer candidates (not mapped yet)
+              pi.BindingAgentName, pi.SigningAgentFirstName, pi.SigningAgentLastName,
+              pi.TrackOrigination, pi.ChannelID,
+              pri.ConstructionType, UPPER(REPLACE(COALESCE(pri.ConstructionType, ''), ' ', '')) AS cons_src,
+              pri.YearOfConstruction, pri.Ppc,
+              pri.BuildingCodeEffectiveness, pc.BCEG AS pc_BCEG, pri.SquareFeet,
+              c.NonHurricaneDeductibleAmount, c.BusinessPur,
+              cov.cov_bucket_count, cov.cov_summary, cov.cov_buckets_552_971,
+              ci.cov_raw_inputs,
+              mort.mortgagee_count, mort.parties_302_1033,
+              -- Guide p.10-14/18: cancellations AND intents carry a cancellation date, and the
+              -- transaction (change) effective date must equal it.  CR = term end date.
+              CASE WHEN vpr.verisk_trans_code IN ('CA','NP','NR','NT','FC','CK','IC','CU','IP','IU','CN','CR')
+                   THEN 1 ELSE 0 END AS is_cancel_or_intent,
+              CASE WHEN vpr.verisk_trans_code = 'CR'
+                   THEN COALESCE(vpr.cancellation_eff_dt, vpr.expiration_dt)
+                   ELSE COALESCE(vpr.cancellation_eff_dt, vpr.trans_eff_dt)    -- run 12/01: IU (Underwriting Cancel) rows
+                   END AS cancel_dt_eff,                                       -- have no cancellation_eff_dt -> use trans eff
+              CASE WHEN NULLIF(TRIM(vpr.second_insured_last_name), '') IS NOT NULL THEN 1 ELSE 0 END AS has_subj2
+          FROM scope vpr
+          CROSS JOIN params p
+          LEFT JOIN core_connect.cc_PolicyInfoes   pi   ON pi.PolicyInfoId   = vpr.policy_container_id
+          LEFT JOIN core_connect.cc_Coverages      c    ON c.CoverageId      = vpr.policy_container_id
+          LEFT JOIN core_connect.cc_PremiumCalcs   pc   ON pc.PremiumCalcId  = vpr.policy_container_id
+          LEFT JOIN core_connect.cc_PropertyInfoes pri  ON pri.PropertyInfoId = vpr.policy_container_id
+          LEFT JOIN cov                            cov  ON cov.container_id  = vpr.policy_container_id
+          LEFT JOIN cov_inputs                     ci   ON ci.container_id   = vpr.policy_container_id
+          LEFT JOIN billing_pay                    bp   ON bp.trueins_policy_num = vpr.underlying_policy_num
+          LEFT JOIN mort                           mort ON mort.container_id = vpr.policy_container_id
+      ),
+      f AS (   -- formatted fields; names = <record>_<start>_<end>_<field>
+          SELECT raw.*,
+              -- ---- common key, positions 14-53 (shared by POLR / PROP / PRP1 / SUBJ) ----
+              '00000'                                                                         AS c_14_18_am_best,          -- N, not found -> zero-fill
+              RPAD(COALESCE(underlying_policy_num, ''), 25, ' ')                              AS c_19_43_policy_number,
+              'HO'                                                                            AS c_44_45_lob,              -- Table 2
+              COALESCE(DATE_FORMAT(CASE WHEN is_cancel_or_intent = 1
+                                        THEN COALESCE(cancel_dt_eff, trans_eff_dt)
+                                        ELSE trans_eff_dt END, '%Y%m%d'), '00000000')         AS c_46_53_trans_eff_dt,
+
+              -- ---- POLR ----
+              CASE                                                                            -- NAIC by underwriting company (Josh 12/02)
+                   WHEN UPPER(TRIM(underwriting_company)) REGEXP 'OH(IO)?$'    THEN '38652'   --   TRUE OH
+                   WHEN UPPER(TRIM(underwriting_company)) LIKE 'TRUE%'
+                     OR UPPER(TRIM(underwriting_company)) LIKE 'TRUSTED RESOURCE%' THEN '16881'   --   TRUE (run 12/02: name is 'Trusted Resource Und...')
+                   ELSE '00000' END                                                           AS polr_54_58_naic,          -- 00000 = unknown company, flagged in review
+              RPAD(COALESCE(underwriting_company, ''), 20, ' ')                               AS polr_59_78_company_name,
+              'S'                                                                             AS polr_79_79_risk_class,    -- Standard on all records (Josh 12/02)
+              'HO'                                                                            AS polr_80_81_policy_class,  -- Table 3
+              COALESCE(DATE_FORMAT(original_inception_dt, '%Y%m%d'), '00000000')              AS polr_82_89_inception_dt,
+              COALESCE(DATE_FORMAT(effective_dt,          '%Y%m%d'), '00000000')              AS polr_90_97_term_begin,
+              COALESCE(DATE_FORMAT(expiration_dt,         '%Y%m%d'), '00000000')              AS polr_98_105_term_end,
+              CASE WHEN is_cancel_or_intent = 1
+                   THEN COALESCE(DATE_FORMAT(cancel_dt_eff, '%Y%m%d'), '00000000')
+                   ELSE '00000000' END                                                        AS polr_106_113_cancel_dt,   -- zero-fill on RI/RE/RC etc.
+              'U'                                                                             AS polr_114_114_mail_addr_type,
+              RPAD(COALESCE(insured_mailing_address1, ''), 50, ' ')                           AS polr_115_164_mail_line1,
+              RPAD(COALESCE(insured_mailing_address2, ''), 50, ' ')                           AS polr_165_214_mail_line2,
+              RPAD(COALESCE(insured_mailing_city, ''), 30, ' ')                               AS polr_215_244_mail_city,
+              RPAD(COALESCE(insured_mailing_state_code, ''), 2, ' ')                          AS polr_245_246_mail_state,
+              RPAD(LEFT(REGEXP_REPLACE(UPPER(COALESCE(insured_mailing_zipcode1, '')), '[^0-9A-Z]', ''), 9), 9, ' ')
+                                                                                              AS polr_247_255_mail_postal,
+              CASE WHEN UPPER(TRIM(insured_mailing_state_code)) IN ('AB','BC','MB','NB','NL','NF','NS','NT','NU','ON','PE','QC','PQ','SK','YT')
+                   THEN 'CA' ELSE 'US' END                                                    AS polr_256_257_mail_country, -- Table 11 (run 12/01: ON/QC/MB mailing)
+              CASE WHEN LENGTH(home_digits) >= 10 THEN RIGHT(home_digits, 10) ELSE '0000000000' END
+                                                                                              AS polr_258_267_home_phone,  -- area(3)+number(7)
+              CASE WHEN LENGTH(cell_digits) >= 10 THEN RIGHT(cell_digits, 10) ELSE '0000000000' END
+                                                                                              AS polr_268_277_cell_phone,  -- area(3)+number(7)
+              REPEAT('0', 14)                                                                 AS polr_278_291_business_phone,
+              RPAD(COALESCE(verisk_trans_code, ''), 2, ' ')                                   AS polr_292_293_trans_code,
+              LPAD(CAST(ROUND(ABS(COALESCE(total_premium, 0)) * 100) AS CHAR), 9, '0')        AS polr_294_302_premium,     -- cents, no decimal
+              CASE pay_plan_src                                                               -- Table 4 (Fenghua, Data Team chat 12/01)
+                   WHEN '1-PAY'       THEN 'A'
+                   WHEN '2-PAY'       THEN 'S'
+                   WHEN '4-PAY'       THEN 'Q'
+                   WHEN 'ESCROW BILL' THEN 'A'
+                   ELSE 'O' END                                                               AS polr_303_303_pay_plan,
+              CASE                                                                            -- Table 8 (Fenghua, Data Team chat 12/03):
+                   WHEN bill_payment_type IS NULL                                  THEN '  '  --   latest cc_billing_data.payment_type;
+                   WHEN bill_payment_type IN ('Credit Card', 'Recurring Credit Card',
+                                              'Credit or Debit Card')              THEN 'CR'  --   no billing row -> blank
+                   WHEN bill_payment_type IN ('ACH', 'Recurring EFT', 'EFT')       THEN 'AH'
+                   WHEN bill_payment_type = 'Check'                                THEN 'CK'
+                   WHEN bill_payment_type = 'Cash'                                 THEN 'CH'
+                   ELSE 'OT' END                                                              AS polr_304_305_pay_method,
+              COALESCE(DATE_FORMAT(trans_dt, '%Y%m%d'), '00000000')                           AS polr_306_313_trans_proc_dt,
+
+              -- ---- PROP ----
+              '01'                                                                            AS prop_54_55_seq,
+              'U'                                                                             AS prop_120_120_addr_type,
+              RPAD(COALESCE(insured_risk_address1, ''), 50, ' ')                              AS prop_121_170_line1,
+              RPAD(COALESCE(insured_risk_address2, ''), 50, ' ')                              AS prop_171_220_line2,
+              RPAD(COALESCE(insured_risk_city, ''), 30, ' ')                                  AS prop_221_250_city,
+              RPAD(COALESCE(insured_risk_state_code, ''), 2, ' ')                             AS prop_251_252_state,
+              RPAD(LEFT(REGEXP_REPLACE(COALESCE(insured_risk_zipcode1, ''), '[^0-9]', ''), 9), 9, ' ')
+                                                                                              AS prop_253_261_postal,
+              'US'                                                                            AS prop_262_263_country,
+              CASE WHEN UPPER(COALESCE(BusinessPur, '')) IN ('Y','YES','1','TRUE')
+                   THEN 'Y' ELSE 'N' END                                                      AS prop_264_264_business_use, -- 12/10 profile: BusinessPur is yes / no / NULL
+              'HO0003'                                                                        AS prop_516_521_iso_form,
+              CASE                                                                            -- Table 14 (Fenghua, Data Team chat 12/01)
+                   WHEN cons_src IN ('FRAMING,WOOD', 'FRAME', 'LOG')                         THEN '1'
+                   WHEN cons_src IN ('VENEER,BRICK')                                         THEN '2'
+                   WHEN cons_src IN ('MASONRY,BLOCK', 'MASONRY,BRICK', 'MASONRY',
+                                     'POUREDCONCRETE', 'BRICKMASONRY')                       THEN '3'
+                   ELSE '1' END                                                               AS prop_522_522_construction, -- Fenghua: anything else = 1
+              LPAD(CAST(COALESCE(YearOfConstruction, 0) AS UNSIGNED), 4, '0')                 AS prop_523_526_year_built,
+              CASE WHEN NULLIF(TRIM(Ppc), '') IS NULL THEN '  '                               -- A/N, ISO Stat Plan
+                   ELSE LPAD(TRIM(Ppc), 2, '0') END                                           AS prop_527_528_ppc,
+              CASE WHEN COALESCE(NULLIF(TRIM(BuildingCodeEffectiveness), ''), NULLIF(TRIM(pc_BCEG), '')) REGEXP '^[0-9][0-9]?$'   -- 4-1: was [0-9] with a 1-2 repeat in braces (broke .format)
+                   THEN LPAD(COALESCE(NULLIF(TRIM(BuildingCodeEffectiveness), ''), TRIM(pc_BCEG)), 2, '0')
+                   WHEN UPPER(COALESCE(NULLIF(TRIM(BuildingCodeEffectiveness), ''), TRIM(pc_BCEG))) IN ('UNGRADED', 'NON-PARTICIPATING')
+                   THEN '99'                                                                  -- Josh 12/02
+                   ELSE '  ' END                                                              AS prop_529_530_bceg,        -- A/N 01-20 / 98-99 [58]
+              '   '                                                                           AS prop_531_533_territory,
+              LPAD(CAST(ROUND(COALESCE(SquareFeet, 0)) AS UNSIGNED), 8, '0')                  AS prop_534_541_sq_ft,
+              LPAD(CAST(ROUND(CAST(REPLACE(COALESCE(NonHurricaneDeductibleAmount, '0'), ',', '') AS DECIMAL(15,2))) AS UNSIGNED), 5, '0')
+                                                                                              AS prop_542_546_deductible1, -- HO overall (AOP) deductible
+              '00000'                                                                         AS prop_547_551_deductible2, -- HO Theft deductible (guide p.58); no source column -> zero-fill
+              COALESCE(cov_buckets_552_971, REPEAT(CONCAT('    ', REPEAT('0', 24)), 15))      AS prop_552_971_cov_buckets,
+
+              -- ---- PRP1 (registration address = property address; mailing if unknown - guide p.64) ----
+              CASE WHEN NULLIF(TRIM(insured_risk_address1), '') IS NOT NULL
+                   THEN RPAD(insured_risk_address1, 50, ' ')
+                   ELSE RPAD(COALESCE(insured_mailing_address1, ''), 50, ' ') END              AS prp1_116_165_line1,
+              CASE WHEN NULLIF(TRIM(insured_risk_address1), '') IS NOT NULL
+                   THEN RPAD(COALESCE(insured_risk_address2, ''), 50, ' ')
+                   ELSE RPAD(COALESCE(insured_mailing_address2, ''), 50, ' ') END             AS prp1_166_215_line2,
+              CASE WHEN NULLIF(TRIM(insured_risk_address1), '') IS NOT NULL
+                   THEN RPAD(COALESCE(insured_risk_city, ''), 30, ' ')
+                   ELSE RPAD(COALESCE(insured_mailing_city, ''), 30, ' ') END                 AS prp1_216_245_city,
+              CASE WHEN NULLIF(TRIM(insured_risk_address1), '') IS NOT NULL
+                   THEN RPAD(COALESCE(insured_risk_state_code, ''), 2, ' ')
+                   ELSE RPAD(COALESCE(insured_mailing_state_code, ''), 2, ' ') END            AS prp1_246_247_state,
+              RPAD(LEFT(REGEXP_REPLACE(COALESCE(CASE WHEN NULLIF(TRIM(insured_risk_address1), '') IS NOT NULL
+                                                     THEN insured_risk_zipcode1 ELSE insured_mailing_zipcode1 END, ''),
+                                       '[^0-9]', ''), 9), 9, ' ')                             AS prp1_248_256_postal,
+              COALESCE(parties_302_1033,
+                       REPEAT(CONCAT(REPEAT(' ', 195), '000000000', REPEAT(' ', 40)), 3))     AS prp1_302_1033_parties,
+
+              -- ---- SUBJ 1 (PP) / SUBJ 2 (SP) ----
+              RPAD(COALESCE(insured_last_name, ''), 30, ' ')                                  AS subj1_56_85_last,
+              RPAD(COALESCE(insured_first_name, ''), 20, ' ')                                 AS subj1_86_105_first,
+              RPAD(COALESCE(insured_middle_name, ''), 20, ' ')                                AS subj1_106_125_middle,
+              RPAD(COALESCE(insured_name_suffix, ''), 3, ' ')                                 AS subj1_126_128_suffix,
+              CASE WHEN YEAR(insured_name_birth_dt) >= 1900 AND MONTH(insured_name_birth_dt) > 0 AND DAYOFMONTH(insured_name_birth_dt) > 0   -- run 12/02: a 0000-xx-00 DOB
+                   THEN DATE_FORMAT(insured_name_birth_dt, '%Y%m%d') ELSE '00000000' END              AS subj1_129_136_dob,
+              CASE                                                                            -- Table 17  TODO(DO-1285): confirm source values
+                   WHEN UPPER(COALESCE(insured_marital_status, '')) LIKE '%PARTNER%'
+                     OR UPPER(COALESCE(insured_marital_status, '')) LIKE '%CIVIL%'    THEN 'P'
+                   WHEN UPPER(LEFT(COALESCE(insured_marital_status, ''), 1)) IN ('S','M','D','W','P')
+                        THEN UPPER(LEFT(insured_marital_status, 1))
+                   ELSE ' ' END                                                               AS subj1_314_314_marital,
+              RPAD(COALESCE(second_insured_last_name, ''), 30, ' ')                           AS subj2_56_85_last,
+              RPAD(COALESCE(second_insured_first_name, ''), 20, ' ')                          AS subj2_86_105_first,
+              RPAD(COALESCE(second_insured_middle_name, ''), 20, ' ')                         AS subj2_106_125_middle,
+              RPAD(COALESCE(second_insured_name_suffix, ''), 3, ' ')                          AS subj2_126_128_suffix,
+              CASE WHEN YEAR(second_insured_name_birth_dt) >= 1900 AND MONTH(second_insured_name_birth_dt) > 0 AND DAYOFMONTH(second_insured_name_birth_dt) > 0   -- run 12/02: a 0000-xx-00 DOB
+                   THEN DATE_FORMAT(second_insured_name_birth_dt, '%Y%m%d') ELSE '00000000' END       AS subj2_129_136_dob
+          FROM raw
+      ),
+      stage AS (
+      SELECT f.*,
+          -- ===================== POLR  positions 10-1145 =====================
+          RPAD(CONCAT(
+              'POLR', c_14_18_am_best, c_19_43_policy_number, c_44_45_lob, c_46_53_trans_eff_dt,
+              polr_54_58_naic, polr_59_78_company_name, polr_79_79_risk_class, polr_80_81_policy_class,
+              polr_82_89_inception_dt, polr_90_97_term_begin, polr_98_105_term_end, polr_106_113_cancel_dt,
+              polr_114_114_mail_addr_type, polr_115_164_mail_line1, polr_165_214_mail_line2,
+              polr_215_244_mail_city, polr_245_246_mail_state, polr_247_255_mail_postal, polr_256_257_mail_country,
+              polr_258_267_home_phone, polr_268_277_cell_phone, polr_278_291_business_phone,
+              polr_292_293_trans_code, polr_294_302_premium, polr_303_303_pay_plan, polr_304_305_pay_method,
+              polr_306_313_trans_proc_dt,
+              REPEAT(' ', 30),          -- 314-343 Producer Number        TODO(DO-1285): agency_id / agent_id?
+              REPEAT(' ', 20),          -- 344-363 Producer FEIN
+              REPEAT(' ', 50),          -- 364-413 Producer Name          (Josh: leave producer fields empty)
+              ' ',                      -- 414     Producer Address Type
+              REPEAT(' ', 100),         -- 415-514 Producer Address Lines
+              REPEAT(' ', 30),          -- 515-544 Producer City
+              '  ',                     -- 545-546 Producer State
+              REPEAT(' ', 9),           -- 547-555 Producer Postal
+              '  ',                     -- 556-557 Producer Country
+              REPEAT(' ', 10),          -- 558-567 Producer Phone (A/N per guide)
+              REPEAT(' ', 50),          -- 568-617 Producer Email
+              REPEAT(' ', 15),          -- 618-632 Client Unique Transaction ID
+              REPEAT(' ', 25),          -- 633-657 Customer Alternate Policy # TODO(DO-1285): prior policy # on rewrite/conversion
+              REPEAT(' ', 11),          -- 658-668 Customer Group ID
+              REPEAT(' ', 8),           -- 669-676 Reserved CV-E
+              ' ',                      -- 677     Policy Effective Until Cancelled
+              '00000',                  -- 678-682 Prior NAIC (N)
+              ' ',                      -- 683     LightSpeed Flag
+              REPEAT(' ', 10)           -- 684-693 LightSpeed ID
+          ), 1136, ' ')                                                                       AS polr_body,             -- 694-1145 filler via RPAD
+
+          -- ===================== PROP  positions 10-1145 =====================
+          RPAD(CONCAT(
+              'PROP', c_14_18_am_best, c_19_43_policy_number, c_44_45_lob, c_46_53_trans_eff_dt,
+              prop_54_55_seq,
+              REPEAT(' ', 60), '0000',  -- 56-119 VIN / Make / Model (A/N), Model Year (N)
+              prop_120_120_addr_type, prop_121_170_line1, prop_171_220_line2, prop_221_250_city,
+              prop_251_252_state, prop_253_261_postal, prop_262_263_country, prop_264_264_business_use,
+              REPEAT(' ', 243),         -- 265-507 Reserved CV-E
+              '  ',                     -- 508-509 Anti-theft Device (A/N)
+              '000000',                 -- 510-515 ISO Automobile Class Code (N)
+              prop_516_521_iso_form, prop_522_522_construction, prop_523_526_year_built, prop_527_528_ppc,
+              prop_529_530_bceg, prop_531_533_territory, prop_534_541_sq_ft,
+              prop_542_546_deductible1, prop_547_551_deductible2,
+              prop_552_971_cov_buckets,
+              REPEAT(' ', 36),          -- 972-1007  Filler
+              REPEAT(' ', 25),          -- 1008-1032 Replaced VIN
+              REPEAT('0', 16),          -- 1033-1048 Replaced Vehicle Eff Date / Vehicle Inception Date
+              REPEAT(' ', 18)           -- 1049-1066 Vehicle Type / Plate Matching
+          ), 1136, ' ')                                                                       AS prop_body,             -- 1067-1145 filler
+
+          -- ===================== PRP1  positions 10-1145 =====================
+          RPAD(CONCAT(
+              'PRP1', c_14_18_am_best, c_19_43_policy_number, c_44_45_lob, c_46_53_trans_eff_dt,
+              REPEAT(' ', 28),          -- 54-81  VIN / Reg State / Leased
+              REPEAT(' ', 8),           -- 82-89  Certificate Date (A/N per guide)
+              REPEAT(' ', 25),          -- 90-114 Prior Policy
+              'U', prp1_116_165_line1, prp1_166_215_line2, prp1_216_245_city,                      -- 115-245 registration = PROP ADDR (guide p.64)
+              prp1_246_247_state, prp1_248_256_postal, 'US',                                       -- 246-258
+              '0000',                   -- 259-262 Fleet Count (0000 = not a fleet policy)
+              'N',                      -- 263     Out-of-State Insurance (default N)
+              'N',                      -- 264     Gray Flag (default N)
+              REPEAT(' ', 16),          -- 265-280 Filler / garage & premium town / plate type & color (MA ALIR only)
+              '00000',                  -- 281-285 Unpaid Premium
+              REPEAT(' ', 16),          -- 286-301 Binder Number
+              prp1_302_1033_parties,    -- 302-1033 Interested Parties 1-3
+              REPEAT(' ', 28),          -- 1034-1061 Registrant Entity / DL # / DL State
+              '000000000',              -- 1062-1070 Registrant SSN (N)
+              REPEAT(' ', 64),          -- 1071-1134 Fed ID / State ID / Plate / Reg # / Prem State
+              '00000',                  -- 1135-1139 Vehicle NAIC State (N -> zero-fill)
+              ' '                       -- 1140      Invalid VIN Flag
+          ), 1136, ' ')                                                                       AS prp1_body,             -- 1141-1145 filler
+
+          -- ===================== SUBJ 1 (PP)  positions 10-1145 =====================
+          RPAD(CONCAT(
+              'SUBJ', c_14_18_am_best, c_19_43_policy_number, c_44_45_lob, c_46_53_trans_eff_dt,
+              'PP', subj1_56_85_last, subj1_86_105_first, subj1_106_125_middle, subj1_126_128_suffix,
+              subj1_129_136_dob,
+              '000000000',              -- 137-145 SSN (zero-fill; never dummy values)
+              'U',                      -- 146     Gender (U = unknown)
+              REPEAT(' ', 28),          -- 147-174 DL # / DL State / Driver Relationship (PTP)
+              'P',                      -- 175     Name Type (parsed)
+              REPEAT(' ', 138),         -- 176-313 Full Name / Federal ID / State ID / VIN
+              subj1_314_314_marital,
+              'I'                       -- 315     Subject Entity Type
+          ), 1136, ' ')                                                                       AS subj1_body,            -- 316-1145 filler
+
+          -- ===================== SUBJ 2 (SP)  positions 10-1145 =====================
+          RPAD(CONCAT(
+              'SUBJ', c_14_18_am_best, c_19_43_policy_number, c_44_45_lob, c_46_53_trans_eff_dt,
+              'SP', subj2_56_85_last, subj2_86_105_first, subj2_106_125_middle, subj2_126_128_suffix,
+              subj2_129_136_dob,
+              '000000000', 'U', REPEAT(' ', 28), 'P', REPEAT(' ', 138),
+              ' ',                      -- 314 Marital Status (no source column for second insured)
+              'I'
+          ), 1136, ' ')                                                                       AS subj2_body
+      FROM f
+      ),
+
+      /* -------------------------------------------------------------------------------------
+         STEP 6  REVIEW - one row per transaction, field by field  (SELECT * FROM review)
+         ------------------------------------------------------------------------------------- */
+      review AS (
+          SELECT
+              CASE WHEN verisk_trans_code IS NULL
+                   THEN 'NOT IN FILE - no row in lk_verisk_transaction_code'
+                   ELSE 'IN FILE' END                                       AS file_status,
+              policy_id, policy_container_id, trans_type_desc, amend_desc, amend_trans_desc, amend_func_desc,
+              underwriting_company,
+              lob_description, verisk_trans_code, verisk_code_desc,
+              cov_bucket_count, cov_summary, cov_raw_inputs, mortgagee_count,
+              CASE WHEN mortgagee_count > 3 THEN 'Y' ELSE 'N' END           AS needs_misc_record,
+              has_subj2,
+              -- raw values behind code-table fields (for Fenghua's lookups / Josh's review)
+              third_party_bill_type, payment_method, bill_payment_type, ConstructionType, insured_marital_status,
+              BuildingCodeEffectiveness, pc_BCEG, BusinessPur, cancellation_eff_dt,
+              agency_id, agency_commercial_name, agent_id,
+              BindingAgentName, SigningAgentFirstName, SigningAgentLastName, TrackOrigination, ChannelID,
+              -- formatted fields
+              c_19_43_policy_number, c_44_45_lob, c_46_53_trans_eff_dt,
+              polr_54_58_naic, polr_59_78_company_name, polr_79_79_risk_class, polr_80_81_policy_class,
+              polr_82_89_inception_dt, polr_90_97_term_begin, polr_98_105_term_end, polr_106_113_cancel_dt,
+              polr_115_164_mail_line1, polr_165_214_mail_line2, polr_215_244_mail_city, polr_245_246_mail_state,
+              polr_247_255_mail_postal, polr_258_267_home_phone, polr_268_277_cell_phone,
+              polr_292_293_trans_code, polr_294_302_premium, polr_303_303_pay_plan, polr_304_305_pay_method,
+              polr_306_313_trans_proc_dt,
+              prop_121_170_line1, prop_171_220_line2, prop_221_250_city, prop_251_252_state, prop_253_261_postal,
+              prop_264_264_business_use, prop_516_521_iso_form, prop_522_522_construction, prop_523_526_year_built,
+              prop_527_528_ppc, prop_529_530_bceg, prop_534_541_sq_ft, prop_542_546_deductible1, prop_547_551_deductible2,
+              subj1_56_85_last, subj1_86_105_first, subj1_129_136_dob, subj1_314_314_marital,
+              subj2_56_85_last, subj2_86_105_first, subj2_129_136_dob,
+              -- data-quality checks (guide p.8 & p.19 DATE RELATIONSHIPS); blank = OK
+              CONCAT_WS('; ',
+                  IF(key_missing = 1,                                                   'encryption key not set (names/DOB/phones encrypted)', NULL),
+                  IF(CHAR_LENGTH(verisk_trans_code) <> 2,                                'lookup verisk_trans_code is not 2 characters', NULL),
+                  IF(polr_98_105_term_end <= polr_90_97_term_begin,                     'term end <= term begin', NULL),
+                  IF(c_46_53_trans_eff_dt NOT BETWEEN polr_90_97_term_begin AND polr_98_105_term_end,
+                                                                                        'trans eff date outside term', NULL),
+                  IF(polr_106_113_cancel_dt <> '00000000'
+                     AND polr_106_113_cancel_dt NOT BETWEEN polr_90_97_term_begin AND polr_98_105_term_end,
+                                                                                        'cancel date outside term', NULL),
+                  IF(is_cancel_or_intent = 1 AND polr_106_113_cancel_dt = '00000000',    'cancel/intent without cancel date', NULL),
+                  IF(verisk_trans_code = 'NB' AND NOT (polr_82_89_inception_dt = c_46_53_trans_eff_dt
+                                                       AND polr_90_97_term_begin = c_46_53_trans_eff_dt),
+                                                                                        'NB: inception/eff/term begin differ', NULL),
+                  IF(verisk_trans_code = 'RW' AND polr_90_97_term_begin <> c_46_53_trans_eff_dt,
+                                                                                        'RW: eff date <> term begin', NULL),
+                  IF(TRIM(subj1_56_85_last) = '' OR TRIM(subj1_86_105_first) = '',      'SUBJ PP name missing', NULL),
+                  IF(TRIM(prop_121_170_line1) = '',                                     'property address missing', NULL),
+                  IF(COALESCE(cov_summary, '') NOT LIKE 'COVA:%',                       'no COVA limit', NULL),
+                  IF(COALESCE(cov_raw_inputs, '') LIKE '%B=NULL%'
+                     OR COALESCE(cov_raw_inputs, '') LIKE '%C=NULL%'
+                     OR COALESCE(cov_raw_inputs, '') LIKE '%D=NULL%',                   'COVB/C/D percentage missing in cc_Coverages', NULL),
+                  IF(polr_54_58_naic = '00000',                                         'NAIC not populated', NULL)
+              )                                                             AS dq_issues,
+              CHAR_LENGTH(polr_body) AS len_polr, CHAR_LENGTH(prop_body) AS len_prop,
+              CHAR_LENGTH(prp1_body) AS len_prp1, CHAR_LENGTH(subj1_body) AS len_subj1    -- each must be 1136 (positions 10-1145)
+          FROM stage
+      ),
+
+      /* -------------------------------------------------------------------------------------
+         STEP 7  FILE - header, body, trailer as 1,145-byte lines in file order.
+           Body order per transaction: POLR, PROP, PRP1, SUBJ(PP), SUBJ(SP when present).
+           Transactions are ordered policy -> trans_dt -> policy_id so same-day activity on a
+           policy goes out in the order it was posted [7].
+         ------------------------------------------------------------------------------------- */
+      body AS (
+          SELECT ROW_NUMBER() OVER (ORDER BY s.underlying_policy_num, s.trans_dt, s.policy_id, r.rt) AS seq,
+                 CASE r.rt WHEN 1 THEN 'POLR' WHEN 2 THEN 'PROP' WHEN 3 THEN 'PRP1' ELSE 'SUBJ' END AS record_type,
+                 -- ASCII only (run 12/01: 235 INITIAL lines had smart quotes, no-break spaces, accents
+                 -- -> more than 1,145 BYTES).  Each character is swapped 1-for-1 so positions hold;
+                 -- anything not listed becomes '?' via CONVERT ... USING ascii.
+                 REPLACE(REPLACE(REPLACE(CONVERT(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(CASE r.rt WHEN 1 THEN s.polr_body WHEN 2 THEN s.prop_body WHEN 3 THEN s.prp1_body WHEN 4 THEN s.subj1_body WHEN 5 THEN s.subj2_body END, _utf8mb4 X'C2A0', ' '), _utf8mb4 X'E28099', ''''), _utf8mb4 X'E28098', ''''), _utf8mb4 X'E2809C', '"'), _utf8mb4 X'E2809D', '"'), _utf8mb4 X'E28093', '-'), _utf8mb4 X'E28094', '-'), _utf8mb4 X'E280A2', '-'), _utf8mb4 X'C2B7', '-'), _utf8mb4 X'C3A9', 'e'), _utf8mb4 X'C3A8', 'e'), _utf8mb4 X'C3AA', 'e'), _utf8mb4 X'C3AB', 'e'), _utf8mb4 X'C3A1', 'a'), _utf8mb4 X'C3A0', 'a'), _utf8mb4 X'C3A2', 'a'), _utf8mb4 X'C3A4', 'a'), _utf8mb4 X'C3A3', 'a'), _utf8mb4 X'C3AD', 'i'), _utf8mb4 X'C3AC', 'i'), _utf8mb4 X'C3AE', 'i'), _utf8mb4 X'C3AF', 'i'), _utf8mb4 X'C3B3', 'o'), _utf8mb4 X'C3B2', 'o'), _utf8mb4 X'C3B4', 'o'), _utf8mb4 X'C3B6', 'o'), _utf8mb4 X'C3B5', 'o'), _utf8mb4 X'C3BA', 'u'), _utf8mb4 X'C3B9', 'u'), _utf8mb4 X'C3BB', 'u'), _utf8mb4 X'C3BC', 'u'), _utf8mb4 X'C3B1', 'n'), _utf8mb4 X'C3A7', 'c'), _utf8mb4 X'C389', 'E'), _utf8mb4 X'C388', 'E'), _utf8mb4 X'C381', 'A'), _utf8mb4 X'C380', 'A'), _utf8mb4 X'C38D', 'I'), _utf8mb4 X'C393', 'O'), _utf8mb4 X'C396', 'O'), _utf8mb4 X'C39A', 'U'), _utf8mb4 X'C39C', 'U'), _utf8mb4 X'C391', 'N'), _utf8mb4 X'C387', 'C') USING ascii), CHAR(9 USING ascii), ' '), CHAR(13 USING ascii), ' '), CHAR(10 USING ascii), ' ') AS body   -- 5-1: TAB/CR/LF -> space (1-for-1)
+          FROM stage s
+          JOIN (SELECT 1 AS rt UNION ALL SELECT 2 UNION ALL SELECT 3
+                UNION ALL SELECT 4 UNION ALL SELECT 5) r
+            ON r.rt < 5 OR s.has_subj2 = 1
+          WHERE s.verisk_trans_code IS NOT NULL
+      ),
+      body_count AS (
+          SELECT COUNT(*) AS n FROM body          -- EFTR Total Number of Records (excludes header & trailer) [51]
+      ),
+      file_lines AS (
+          -- EFHR header [50]
+          SELECT 1 AS line_no, 'EFHR' AS record_type,
+                 RPAD(CONCAT(
+                     '000000001',                              -- 1-9    Record Number: always 000000001
+                     'EFHR',                                   -- 10-13  Record Type
+                     'CF01',                                   -- 14-17  Version
+                     'F',                                      -- 18     Record Format
+                     'F',                                      -- 19     Submission Type
+                     '   ',                                    -- 20-22  Input Format (blanks)
+                     DATE_FORMAT(p.run_ts, '%Y%m%d'),          -- 23-30  Date Created  CCYYMMDD
+                     DATE_FORMAT(p.run_ts, '%H%i%s'),          -- 31-36  Time Created  HHMMSS (24h)
+                     'VERI',                                   -- 37-40  Product ID Code
+                     DATE_FORMAT(p.rpt_begin, '%Y%m%d'),       -- 41-48  Reporting Period Begin
+                     DATE_FORMAT(p.rpt_end,   '%Y%m%d')        -- 49-56  Reporting Period End
+                 ), 1145, ' ') AS verisk_line                  -- 57-1145 Filler
+          FROM params p
+
+          UNION ALL
+
+          -- body records: record numbers 2 .. n+1
+          SELECT b.seq + 1, b.record_type,
+                 CONCAT(LPAD(b.seq + 1, 9, '0'), b.body)
+          FROM body b
+
+          UNION ALL
+
+          -- EFTR trailer [51]
+          SELECT bc.n + 2, 'EFTR',
+                 RPAD(CONCAT(
+                     LPAD(bc.n + 2, 9, '0'),                   -- 1-9    Record Number (last line)
+                     'EFTR',                                   -- 10-13  Record Type
+                     LPAD(bc.n, 9, '0')                        -- 14-22  Total Number of Records
+                 ), 1145, ' ')                                 -- 23-1145 Filler
+          FROM body_count bc
+      )
+
+      -- @@FINAL_SELECT@@  (verisk_test.py replaces everything from here to the next marker)
+      -- 4-1/5-1: ONE column, file order, no ';' - safe for a DAG that '|'-joins or writes every column.
+      SELECT verisk_line
+      FROM file_lines
+      ORDER BY line_no
+      -- @@END_FINAL_SELECT@@
